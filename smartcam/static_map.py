@@ -6,10 +6,14 @@ in hot places need a higher score and real travel before they can raise an alert
 so a place cools down again if nothing false shows up there.
 """
 
+import logging
+import os
 import time
 from pathlib import Path
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 GRID = (18, 32)  # rows, cols
 
@@ -22,8 +26,25 @@ class StaticMap:
         self.heat = np.zeros(GRID, np.float32)
         self.updated = time.time()
         if path and path.exists():
-            data = np.load(path)
-            self.heat, self.updated = data["heat"], float(data["updated"])
+            self._load(path)
+
+    def _load(self, path: Path) -> None:
+        """Read a saved map. One that can't be read (cut short by a power cut, say) is set aside, not fatal:
+        the camera starts with an empty map and learns its static spots again."""
+        try:
+            with np.load(path) as data:
+                heat, updated = np.asarray(data["heat"], np.float32), float(data["updated"])
+            if heat.shape != GRID:
+                raise ValueError(f"grid {heat.shape}, expected {GRID}")
+        except Exception as e:
+            aside = path.with_name(path.name + ".corrupt")
+            log.warning("static map %s can't be read (%r); starting empty, old file kept as %s", path, e, aside.name)
+            try:
+                path.replace(aside)
+            except OSError:
+                pass
+            return
+        self.heat, self.updated = heat, updated
 
     def _cells(self, box: tuple) -> tuple[slice, slice]:
         rows, cols = GRID
@@ -52,5 +73,10 @@ class StaticMap:
     def save(self) -> None:
         if self.path:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.path, "wb") as f:
+            # Write a new file and swap it in, so a crash or power cut mid-save leaves the old map whole.
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            with open(tmp, "wb") as f:
                 np.savez(f, heat=self.heat, updated=self.updated)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)

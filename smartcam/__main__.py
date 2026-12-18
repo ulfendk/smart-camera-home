@@ -19,6 +19,11 @@ from .wallfeed import WallConfig, WallFeed
 from .web import create_app
 
 
+log = logging.getLogger("smartcam")
+
+STOP_GRACE = 30.0   # seconds a crashed smartcam gets to shut down cleanly before it just exits
+
+
 class Restart(Exception):
     """Raised to leave the task group cleanly and start again with the new config."""
 
@@ -75,40 +80,69 @@ async def main() -> None:
     if alarm is not None:
         await alarm.startup()
     try:
+        stopping: list[asyncio.TimerHandle] = []
+
+        def on_crash() -> None:
+            server.should_exit = True   # else the web UI keeps answering and the healthcheck stays green
+            if not stopping:            # and if something won't stop, leave anyway so Docker starts us again
+                stopping.append(asyncio.get_running_loop().call_later(STOP_GRACE, _exit_now))
+
         async with asyncio.TaskGroup() as tg:
-            tg.create_task(go2rtc.run(cfg))
+            def start(name: str, coro) -> None:
+                tg.create_task(_watched(name, coro, on_crash), name=name)
+
+            start("go2rtc", go2rtc.run(cfg))
             await asyncio.sleep(2)  # let go2rtc open its RTSP port before anything connects
-            tg.create_task(recorder.run(cfg, should_record=lambda name: engine.away))
-            tg.create_task(retention.run(cfg, db))
-            tg.create_task(timesync.run(cfg))
-            tg.create_task(detection.run(cfg, engine, watchdog))
+            start("recorders", recorder.run(cfg, should_record=lambda name: engine.away))
+            start("retention", retention.run(cfg, db))
+            start("timesync", timesync.run(cfg))
+            start("detection", detection.run(cfg, engine, watchdog))
             if watchdog is not None:
-                tg.create_task(watchdog.run())
-            tg.create_task(server.serve())
+                start("stream watchdog", watchdog.run())
+            start("web server", server.serve())
             if cfg.mqtt.enabled:
-                tg.create_task(mqtt.run())
+                start("MQTT", mqtt.run())
             if link is not None:
-                tg.create_task(link.run())
+                start("Home Assistant link", link.run())
             if presence is not None:
-                tg.create_task(presence.run())
+                start("presence", presence.run())
             if alarm is not None:
-                tg.create_task(alarm.morning_clock())
+                start("alarm clock", alarm.morning_clock())
             if doorbell is not None:
-                tg.create_task(doorbell.run())
+                start("doorbell", doorbell.run())
             if person_lights is not None:
-                tg.create_task(person_lights.resume())   # lights left up by a crash or restart go back
+                start("person lights", person_lights.resume())   # lights left up by a crash or restart go back
             if WallConfig(**cfg.wall).enabled:
-                tg.create_task(WallFeed(cfg, engine).run())
-            tg.create_task(_restart_on(restart))
+                start("wall feed", WallFeed(cfg, engine).run())
+            start("restart", _restart_on(restart))
     finally:
         if alarm is not None:
             await alarm.close()   # an alarm in progress switches its warning lights off
 
 
+async def _watched(name: str, coro, on_crash) -> None:
+    """Run one of smartcam's tasks. If it fails, say so: a task group cancels the other tasks without a
+    word, and a half-stopped smartcam (web UI up; no go2rtc, recorders or Home Assistant) looks healthy."""
+    try:
+        await coro
+    except Restart:
+        raise
+    except Exception:
+        log.exception("%s failed; stopping smartcam so it starts again", name)
+        on_crash()
+        raise
+
+
+def _exit_now() -> None:
+    log.critical("smartcam did not stop within %.0fs of a failure; exiting", STOP_GRACE)
+    logging.shutdown()
+    os._exit(1)
+
+
 async def _restart_on(event: asyncio.Event) -> None:
     await event.wait()
     await asyncio.sleep(0.5)   # let the HTTP response go out
-    logging.getLogger("smartcam").info("restarting to apply the new config")
+    log.info("restarting to apply the new config")
     raise Restart
 
 
